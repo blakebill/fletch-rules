@@ -44,14 +44,33 @@ function Invoke-DownloadWithFallback {
     $lastErr = $null
     foreach ($url in $Urls) {
         for ($attempt = 1; $attempt -le $RetriesPerUrl; $attempt++) {
+            $tmpGz = "$OutFile.dl.gz"
             try {
                 Write-Host "  Fetching $Label ($url)..."
-                Invoke-WebRequest -Uri $url -OutFile $OutFile -Headers $headers -TimeoutSec 60 -UseBasicParsing
+                if ($url.EndsWith(".gz", [StringComparison]::OrdinalIgnoreCase)) {
+                    Invoke-WebRequest -Uri $url -OutFile $tmpGz -Headers $headers -TimeoutSec 60 -UseBasicParsing
+                    $inStream = [System.IO.File]::OpenRead($tmpGz)
+                    try {
+                        $gzStream = New-Object System.IO.Compression.GZipStream($inStream, [System.IO.Compression.CompressionMode]::Decompress)
+                        try {
+                            $outStream = [System.IO.File]::Create($OutFile)
+                            try {
+                                $gzStream.CopyTo($outStream)
+                            } finally { $outStream.Dispose() }
+                        } finally { $gzStream.Dispose() }
+                    } finally {
+                        $inStream.Dispose()
+                        Remove-Item -Force $tmpGz -ErrorAction SilentlyContinue
+                    }
+                } else {
+                    Invoke-WebRequest -Uri $url -OutFile $OutFile -Headers $headers -TimeoutSec 60 -UseBasicParsing
+                }
                 if ((Test-Path $OutFile) -and (Get-Item $OutFile).Length -gt 0) {
                     return
                 }
             } catch {
                 $lastErr = $_
+                Remove-Item -Force $tmpGz -ErrorAction SilentlyContinue
                 Write-Warning "  Attempt $attempt failed for $Label ($url): $($_.Exception.Message)"
                 Start-Sleep -Seconds 2
             }
@@ -194,23 +213,30 @@ if (Test-Path $CustomGeoIpDir) {
     }
 }
 
-Write-Host "==> 5/6 Downloading & verifying ASN.mmdb (for lazy IP-ASN rules)..."
-$asnOut = Join-Path $OutputDir "ASN.mmdb"
-Invoke-DownloadWithFallback -Label "ASN.mmdb" -OutFile $asnOut -Urls @(
-    "https://cdn.jsdelivr.net/npm/@ip-location-db/asn-mmdb/asn.mmdb",
-    "https://raw.githubusercontent.com/sapics/ip-location-db/main/asn-mmdb/asn.mmdb",
-    "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-ASN.mmdb"
+Write-Host "==> 5/6 Downloading raw IPv4/IPv6 ASN datasets (for embedded 4-in-1 FASN table)..."
+$asnV4Csv = Join-Path $WorkDir "asn-ipv4.csv"
+$asnV6Csv = Join-Path $WorkDir "asn-ipv6.csv"
+Invoke-DownloadWithFallback -Label "ASN IPv4 CSV/TSV" -OutFile $asnV4Csv -Urls @(
+    "https://cdn.jsdelivr.net/npm/@ip-location-db/asn/asn-ipv4.csv",
+    "https://raw.githubusercontent.com/sapics/ip-location-db/main/asn/asn-ipv4.csv",
+    "https://cdn.jsdelivr.net/npm/@ip-location-db/iptoasn-asn/iptoasn-asn-ipv4.csv",
+    "https://iptoasn.com/data/ip2asn-v4.tsv.gz"
 )
-$asnVerifyRaw = & $FletchExe geodata verify-asn $asnOut
-if ($LASTEXITCODE -ne 0) {
-    throw "ASN.mmdb verification failed via fletch geodata verify-asn!"
-}
-Write-Host $asnVerifyRaw
+Invoke-DownloadWithFallback -Label "ASN IPv6 CSV/TSV" -OutFile $asnV6Csv -Urls @(
+    "https://cdn.jsdelivr.net/npm/@ip-location-db/asn/asn-ipv6.csv",
+    "https://raw.githubusercontent.com/sapics/ip-location-db/main/asn/asn-ipv6.csv",
+    "https://cdn.jsdelivr.net/npm/@ip-location-db/iptoasn-asn/iptoasn-asn-ipv6.csv",
+    "https://iptoasn.com/data/ip2asn-v6.tsv.gz"
+)
 
-Write-Host "==> 6/6 Compiling fletch.fgd (v2), compressing fletch.fgd.zst, and verifying roundtrip..."
+Write-Host "==> 6/6 Compiling 4-in-1 fletch.fgd (GeoSite + GeoIP + Country + ASN), compressing fletch.fgd.zst, and verifying..."
 $fgdRaw = Join-Path $WorkDir "fletch.fgd"
 $fgdZst = Join-Path $OutputDir "fletch.fgd.zst"
 $fgdVerified = Join-Path $WorkDir "fletch.verified.fgd"
+
+# Ensure no stale standalone ASN.mmdb remains in OutputDir
+$staleAsn = Join-Path $OutputDir "ASN.mmdb"
+if (Test-Path $staleAsn) { Remove-Item -Force $staleAsn -ErrorAction SilentlyContinue }
 
 $buildArgs = @(
     "geodata", "build-raw",
@@ -219,6 +245,8 @@ $buildArgs = @(
     "--country-ipv6-csv", $ipv6Csv,
     "--apnic-file", $apnicFile,
     "--geoip-dir", $GeoIpOverridesDir,
+    "--asn-ipv4-csv", $asnV4Csv,
+    "--asn-ipv6-csv", $asnV6Csv,
     "-o", $fgdRaw
 )
 if (Test-Path $CustomGeoSiteDir) {
@@ -240,6 +268,15 @@ $inspect = $inspectJson | ConvertFrom-Json
 if (-not $inspect.crc32_ok) { throw "Compiled fletch.fgd failed CRC32 verification." }
 if ($inspect.geosite_categories -lt 1000) { throw "Unexpectedly low GeoSite category count: $($inspect.geosite_categories)" }
 if ($inspect.geoip_categories -lt 200) { throw "Unexpectedly low GeoIP category count: $($inspect.geoip_categories)" }
+if (-not $inspect.has_asn -or $inspect.asn_ranges -lt 50000) {
+    throw "Unexpectedly missing or small embedded ASN table: has_asn=$($inspect.has_asn), asn_ranges=$($inspect.asn_ranges)"
+}
+
+$asnVerifyRaw = & $FletchExe geodata verify-asn $fgdRaw
+if ($LASTEXITCODE -ne 0) {
+    throw "Embedded ASN verification failed via fletch geodata verify-asn!"
+}
+Write-Host $asnVerifyRaw
 
 # Compress with zstd level 19 (window <= 8 MiB, 100% compatible with Fletch's pure-Rust ruzstd decoder)
 zstd -19 -f $fgdRaw -o $fgdZst
@@ -259,20 +296,16 @@ if ($hRaw -ne $hVer) {
 }
 
 $hZst = (Get-FileHash -Algorithm SHA256 $fgdZst).Hash.ToLowerInvariant()
-$hAsn = (Get-FileHash -Algorithm SHA256 $asnOut).Hash.ToLowerInvariant()
 $sumsPath = Join-Path $OutputDir "SHA256SUMS.txt"
 @(
     "$hZst  fletch.fgd.zst"
-    "$hAsn  ASN.mmdb"
 ) | Set-Content -Path $sumsPath -Encoding ascii
 
 $zstSizeMb = [Math]::Round((Get-Item $fgdZst).Length / 1MB, 2)
 $rawSizeMb = [Math]::Round((Get-Item $fgdRaw).Length / 1MB, 2)
-$asnSizeMb = [Math]::Round((Get-Item $asnOut).Length / 1MB, 2)
 
 Write-Host ""
-Write-Host "Build complete!" -ForegroundColor Green
-Write-Host "  fletch.fgd (uncompressed): $rawSizeMb MB ($($inspect.geosite_categories) GeoSite / $($inspect.geoip_categories) GeoIP)"
+Write-Host "Build complete (4-in-1 single archive)!" -ForegroundColor Green
+Write-Host "  fletch.fgd (uncompressed): $rawSizeMb MB ($($inspect.geosite_categories) GeoSite / $($inspect.geoip_categories) GeoIP / $($inspect.asn_ranges) ASN ranges)"
 Write-Host "  dist/fletch.fgd.zst      : $zstSizeMb MB (SHA256: $hZst)"
-Write-Host "  dist/ASN.mmdb            : $asnSizeMb MB (SHA256: $hAsn)"
 Write-Host "  dist/SHA256SUMS.txt      : ready"

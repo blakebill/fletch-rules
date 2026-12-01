@@ -27,7 +27,7 @@ jobs:
       - name: Checkout fletch-rules
         uses: actions/checkout@v4
 
-      - name: Try downloading prebuilt Fletch binary (>= 0.7.0 with build-raw)
+      - name: Try downloading prebuilt Fletch binary (>= 0.8.0 with 4-in-1 ASN build-raw)
         id: fetch_fletch
         shell: pwsh
         env:
@@ -38,7 +38,16 @@ jobs:
           if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
           $ready = $false
           try {
-            $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/blakebill/fletch/releases?per_page=20" -Headers $headers
+            $releasesUri = "https://api.github.com/repos/blakebill/fletch/releases?per_page=20"
+            try {
+              $releases = Invoke-RestMethod -Uri $releasesUri -Headers $headers
+            } catch {
+              if ($headers.ContainsKey("Authorization")) {
+                $releases = Invoke-RestMethod -Uri $releasesUri -Headers @{ "User-Agent" = "fletch-rules-ci" }
+              } else {
+                throw
+              }
+            }
             $latest = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^v?\d+\.\d+\.\d+$' } | Select-Object -First 1
             if ($latest) {
               $asset = $latest.assets | Where-Object { $_.name -like "fletch-windows-amd64-*.zip" } | Select-Object -First 1
@@ -49,12 +58,12 @@ jobs:
                 $exe = Get-ChildItem -Path tools -Filter "fletch*.exe" -Recurse | Select-Object -First 1
                 if ($exe) {
                   $helpOut = (& $exe.FullName geodata --help) -join "`n"
-                  if ($LASTEXITCODE -eq 0 -and $helpOut -match "build-raw" -and $helpOut -match "verify-asn") {
+                  if ($LASTEXITCODE -eq 0 -and $helpOut -match "build-raw" -and $helpOut -match "asn-ipv4-csv") {
                     Copy-Item $exe.FullName tools\fletch.exe -Force
                     $ready = $true
                     Write-Host "Using released Fletch $($latest.tag_name): $(& tools\fletch.exe -v)"
                   } else {
-                    Write-Host "Released Fletch $($latest.tag_name) does not yet support 'geodata build-raw'; will build from blakebill/fletch main."
+                    Write-Host "Released Fletch $($latest.tag_name) does not yet support 4-in-1 '--asn-ipv4-csv'; will build from blakebill/fletch main."
                   }
                 }
               }
@@ -70,6 +79,11 @@ jobs:
         with:
           repository: blakebill/fletch
           path: _fletch_src
+          token: ''
+
+      - name: Setup Rust stable (fallback)
+        if: steps.fetch_fletch.outputs.prebuilt != 'true'
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust build for fallback Fletch compiler
         if: steps.fetch_fletch.outputs.prebuilt != 'true'
@@ -81,11 +95,15 @@ jobs:
         if: steps.fetch_fletch.outputs.prebuilt != 'true'
         shell: pwsh
         run: |
-          cargo build --release --manifest-path _fletch_src/Cargo.toml
+          if (Test-Path "_fletch_src/Cargo.lock") {
+            cargo build --release --locked --manifest-path _fletch_src/Cargo.toml
+          } else {
+            cargo build --release --manifest-path _fletch_src/Cargo.toml
+          }
           Copy-Item _fletch_src/target/release/fletch.exe tools/fletch.exe -Force
           & tools/fletch.exe -v
 
-      - name: Synthesize fletch.fgd.zst and ASN.mmdb from raw authoritative sources
+      - name: Synthesize 4-in-1 fletch.fgd.zst from raw authoritative sources
         shell: pwsh
         run: |
           ./scripts/build-all.ps1 -FletchExe (Resolve-Path tools/fletch.exe).Path -OutputDir dist -WorkDir work
@@ -100,24 +118,24 @@ jobs:
           $inspect = (& tools/fletch.exe geodata inspect work/fletch.fgd) -join "`n" | ConvertFrom-Json
           $zstSize = [Math]::Round((Get-Item dist/fletch.fgd.zst).Length / 1MB, 2)
           $rawSize = [Math]::Round((Get-Item work/fletch.fgd).Length / 1MB, 2)
-          $asnSize = [Math]::Round((Get-Item dist/ASN.mmdb).Length / 1MB, 2)
           $fletchVer = (& tools/fletch.exe -v)
-          @"
-          ### Fletch GeoData ($tag)
+          $notesTemplate = @'
+          ### Fletch GeoData 4-in-1 ({0})
 
-          Built directly from authoritative upstream raw sources:
-          - **GeoSite**: `v2fly/domain-list-community` ($($inspect.geosite_categories) categories, merged `@attr` bitsets)
-          - **GeoIP**: `sapics/ip-location-db` (CC0 RIR+BGP) + `APNIC delegated-apnic-latest` + China BGP (`17mon/china_ip_list` & `gaoyifan/china-operator-ip`) + official Cloudflare / Telegram / Google / CloudFront / Fastly CIDRs ($($inspect.geoip_categories) categories)
-          - **ASN**: `sapics/ip-location-db` CC0 `ASN.mmdb` (verified via `fletch geodata verify-asn`)
+          Single-file zero-copy `FGD` archive built directly from authoritative upstream raw sources (GeoSite + Country GeoIP + Service GeoIP + embedded `FASN` ASN table):
+          - **GeoSite**: `v2fly/domain-list-community` ({1} categories, merged attribute bitsets)
+          - **GeoIP & Country**: `sapics/ip-location-db` (CC0 RIR+BGP) + `APNIC delegated-apnic-latest` + China BGP (`17mon/china_ip_list` & `gaoyifan/china-operator-ip`) + official Cloudflare / Telegram / Google / CloudFront / Fastly CIDRs ({2} categories)
+          - **Embedded ASN**: `sapics/ip-location-db` / `iptoasn` IPv4+IPv6 ranges ({3} merged ranges, page-aligned `/16`-indexed `FASN` section verified via `fletch geodata verify-asn`)
 
           | Asset | Size | Notes |
           | --- | --- | --- |
-          | `fletch.fgd.zst` | $zstSize MB | Unpacks to $rawSize MB zero-copy `FGD v$($inspect.format_version)` mmap archive |
-          | `ASN.mmdb` | $asnSize MB | Lazy on-demand mmap for `IP-ASN` rules |
-          | `SHA256SUMS.txt` | - | SHA-256 checksums |
+          | `fletch.fgd.zst` | {4} MB | Unpacks to {5} MB 4-in-1 zero-copy `FGD v{6}` mmap archive |
+          | `SHA256SUMS.txt` | - | SHA-256 checksum |
 
-          Compiled with: ``$fletchVer``
-          "@ | Set-Content -Path dist/release-notes.md -Encoding utf8
+          Compiled with: `{7}`
+          '@
+          $notes = $notesTemplate -f $tag, $inspect.geosite_categories, $inspect.geoip_categories, $inspect.asn_ranges, $zstSize, $rawSize, $inspect.format_version, $fletchVer
+          $notes | Set-Content -Path dist/release-notes.md -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Publish GitHub Release
@@ -129,7 +147,6 @@ jobs:
           make_latest: true
           files: |
             dist/fletch.fgd.zst
-            dist/ASN.mmdb
             dist/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
