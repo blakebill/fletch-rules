@@ -1,0 +1,6 @@
+# Drop custom GeoIP CIDR override lists here (e.g. `my-lan.txt` or `cn.txt`).
+# Supported line syntax:
+#   203.0.113.0/24
+#   2001:db8::/32
+#   198.51.100.1-198.51.100.254
+#   IP-CIDR,198.51.100.0/24,no-resolve

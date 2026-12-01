@@ -1,0 +1,7 @@
+# Drop custom GeoSite override lists here (e.g. `my-direct.txt`, `my-proxy.txt`).
+# Supported line syntax:
+#   domain:example.com        (or bare `example.com` / `+.example.com`)
+#   full:exact.example.com    (or `DOMAIN,exact.example.com`)
+#   keyword:tracker           (or `DOMAIN-KEYWORD,tracker`)
+#   regexp:^ad[0-9]+\.        (or `DOMAIN-REGEX,^ad[0-9]+\.`)
+#   example.cn @cn            (optional @attr tags)

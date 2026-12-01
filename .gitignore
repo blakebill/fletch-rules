@@ -1,0 +1,11 @@
+work/
+dist/
+tools/
+*.fgd
+*.fgd.zst
+*.mmdb
+*.csv
+*.tar.gz
+*.zip
+*.tmp
+SHA256SUMS.txt

@@ -1,0 +1,6 @@
+# Enforce LF line endings for text files and keep binary GeoData files intact
+* text=auto eol=lf
+*.fgd binary
+*.zst binary
+*.mmdb binary
+*.dat binary

@@ -1,0 +1,148 @@
+name: Build & Release Fletch GeoData
+
+on:
+  schedule:
+    # Daily 20:30 UTC (04:30 Asia/Shanghai)
+    - cron: '30 20 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-rules.yml'
+      - 'scripts/**'
+      - 'custom/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-fletch-rules
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout fletch-rules
+        uses: actions/checkout@v4
+
+      - name: Try downloading prebuilt Fletch binary (>= 0.7.0 with build-raw)
+        id: fetch_fletch
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force -Path tools | Out-Null
+          $headers = @{ "User-Agent" = "fletch-rules-ci" }
+          if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
+          $ready = $false
+          try {
+            $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/blakebill/fletch/releases?per_page=20" -Headers $headers
+            $latest = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^v?\d+\.\d+\.\d+$' } | Select-Object -First 1
+            if ($latest) {
+              $asset = $latest.assets | Where-Object { $_.name -like "fletch-windows-amd64-*.zip" } | Select-Object -First 1
+              if ($asset) {
+                $zip = Join-Path (Resolve-Path tools).Path $asset.name
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -Headers @{ "User-Agent" = "fletch-rules-ci" }
+                Expand-Archive -Path $zip -DestinationPath tools -Force
+                $exe = Get-ChildItem -Path tools -Filter "fletch*.exe" -Recurse | Select-Object -First 1
+                if ($exe) {
+                  $helpOut = (& $exe.FullName geodata --help) -join "`n"
+                  if ($LASTEXITCODE -eq 0 -and $helpOut -match "build-raw" -and $helpOut -match "verify-asn") {
+                    Copy-Item $exe.FullName tools\fletch.exe -Force
+                    $ready = $true
+                    Write-Host "Using released Fletch $($latest.tag_name): $(& tools\fletch.exe -v)"
+                  } else {
+                    Write-Host "Released Fletch $($latest.tag_name) does not yet support 'geodata build-raw'; will build from blakebill/fletch main."
+                  }
+                }
+              }
+            }
+          } catch {
+            Write-Host "No suitable prebuilt Fletch release available yet ($($_.Exception.Message)); will build from source."
+          }
+          "prebuilt=$($ready.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout blakebill/fletch (fallback source build)
+        if: steps.fetch_fletch.outputs.prebuilt != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: blakebill/fletch
+          path: _fletch_src
+
+      - name: Cache Rust build for fallback Fletch compiler
+        if: steps.fetch_fletch.outputs.prebuilt != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: _fletch_src
+
+      - name: Build Fletch compiler from source (fallback)
+        if: steps.fetch_fletch.outputs.prebuilt != 'true'
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path _fletch_src/Cargo.toml
+          Copy-Item _fletch_src/target/release/fletch.exe tools/fletch.exe -Force
+          & tools/fletch.exe -v
+
+      - name: Synthesize fletch.fgd.zst and ASN.mmdb from raw authoritative sources
+        shell: pwsh
+        run: |
+          ./scripts/build-all.ps1 -FletchExe (Resolve-Path tools/fletch.exe).Path -OutputDir dist -WorkDir work
+
+      - name: Compute release tag and notes
+        id: meta
+        shell: pwsh
+        run: |
+          $tz = [System.TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
+          $nowCn = [System.TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $tz)
+          $tag = $nowCn.ToString("yyyyMMdd")
+          $inspect = (& tools/fletch.exe geodata inspect work/fletch.fgd) -join "`n" | ConvertFrom-Json
+          $zstSize = [Math]::Round((Get-Item dist/fletch.fgd.zst).Length / 1MB, 2)
+          $rawSize = [Math]::Round((Get-Item work/fletch.fgd).Length / 1MB, 2)
+          $asnSize = [Math]::Round((Get-Item dist/ASN.mmdb).Length / 1MB, 2)
+          $fletchVer = (& tools/fletch.exe -v)
+          @"
+          ### Fletch GeoData ($tag)
+
+          Built directly from authoritative upstream raw sources (**zero MetaCubeX dependency**):
+          - **GeoSite**: `v2fly/domain-list-community` ($($inspect.geosite_categories) categories, merged `@attr` bitsets)
+          - **GeoIP**: `sapics/ip-location-db` (CC0 RIR+BGP) + `APNIC delegated-apnic-latest` + China BGP (`17mon/china_ip_list` & `gaoyifan/china-operator-ip`) + official Cloudflare / Telegram / Google / CloudFront / Fastly CIDRs ($($inspect.geoip_categories) categories)
+          - **ASN**: `sapics/ip-location-db` CC0 `ASN.mmdb` (verified via `fletch geodata verify-asn`)
+
+          | Asset | Size | Notes |
+          | --- | --- | --- |
+          | `fletch.fgd.zst` | $zstSize MB | Unpacks to $rawSize MB zero-copy `FGD v$($inspect.format_version)` mmap archive |
+          | `ASN.mmdb` | $asnSize MB | Lazy on-demand mmap for `IP-ASN` rules |
+          | `SHA256SUMS.txt` | - | SHA-256 checksums |
+
+          Compiled with: ``$fletchVer``
+          "@ | Set-Content -Path dist/release-notes.md -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Fletch GeoData ${{ steps.meta.outputs.tag }}
+          body_path: dist/release-notes.md
+          make_latest: true
+          files: |
+            dist/fletch.fgd.zst
+            dist/ASN.mmdb
+            dist/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prune old releases (keep latest 14)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $releases = gh release list --limit 100 --json tagName,createdAt | ConvertFrom-Json | Sort-Object createdAt -Descending
+          if ($releases.Count -gt 14) {
+            foreach ($old in $releases | Select-Object -Skip 14) {
+              Write-Host "Pruning old release $($old.tagName)..."
+              gh release delete $old.tagName --yes --cleanup-tag
+            }
+          }
