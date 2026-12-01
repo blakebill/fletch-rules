@@ -105,7 +105,7 @@ jobs:
           @"
           ### Fletch GeoData ($tag)
 
-          Built directly from authoritative upstream raw sources (**zero MetaCubeX dependency**):
+          Built directly from authoritative upstream raw sources:
           - **GeoSite**: `v2fly/domain-list-community` ($($inspect.geosite_categories) categories, merged `@attr` bitsets)
           - **GeoIP**: `sapics/ip-location-db` (CC0 RIR+BGP) + `APNIC delegated-apnic-latest` + China BGP (`17mon/china_ip_list` & `gaoyifan/china-operator-ip`) + official Cloudflare / Telegram / Google / CloudFront / Fastly CIDRs ($($inspect.geoip_categories) categories)
           - **ASN**: `sapics/ip-location-db` CC0 `ASN.mmdb` (verified via `fletch geodata verify-asn`)
