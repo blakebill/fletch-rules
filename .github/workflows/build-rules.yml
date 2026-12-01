@@ -73,13 +73,12 @@ jobs:
           }
           "prebuilt=$($ready.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Checkout blakebill/fletch (fallback source build)
+      - name: Clone blakebill/fletch (fallback source build)
         if: steps.fetch_fletch.outputs.prebuilt != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: blakebill/fletch
-          path: _fletch_src
-          token: ''
+        shell: pwsh
+        run: |
+          if (Test-Path "_fletch_src") { Remove-Item -Recurse -Force "_fletch_src" }
+          git clone --depth 1 https://github.com/blakebill/fletch.git _fletch_src
 
       - name: Setup Rust stable (fallback)
         if: steps.fetch_fletch.outputs.prebuilt != 'true'
