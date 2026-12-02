@@ -23,14 +23,24 @@ if ([string]::IsNullOrWhiteSpace($FletchExe) -or -not (Test-Path $FletchExe)) {
     throw "fletch.exe not found. Pass -FletchExe <path-to-fletch.exe>."
 }
 
-$OutputDir = [IO.Path]::GetFullPath((Join-Path $RepoRoot $OutputDir))
-$WorkDir = [IO.Path]::GetFullPath((Join-Path $RepoRoot $WorkDir))
-$CustomGeoSiteDir = [IO.Path]::GetFullPath((Join-Path $RepoRoot (Join-Path $CustomDir "geosite")))
-$CustomGeoIpDir = [IO.Path]::GetFullPath((Join-Path $RepoRoot (Join-Path $CustomDir "geoip")))
+function Resolve-RepoPath {
+    param([string]$Base, [string]$InputPath)
+    if ([IO.Path]::IsPathRooted($InputPath)) {
+        return [IO.Path]::GetFullPath($InputPath)
+    }
+    return [IO.Path]::GetFullPath((Join-Path $Base $InputPath))
+}
+
+$OutputDir = Resolve-RepoPath $RepoRoot $OutputDir
+$WorkDir = Resolve-RepoPath $RepoRoot $WorkDir
+$CustomRoot = Resolve-RepoPath $RepoRoot $CustomDir
+$CustomGeoSiteDir = [IO.Path]::GetFullPath((Join-Path $CustomRoot "geosite"))
+$CustomGeoIpDir = [IO.Path]::GetFullPath((Join-Path $CustomRoot "geoip"))
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 $GeoIpOverridesDir = Join-Path $WorkDir "geoip-overrides"
+if (Test-Path $GeoIpOverridesDir) { Remove-Item -Recurse -Force $GeoIpOverridesDir }
 New-Item -ItemType Directory -Force -Path $GeoIpOverridesDir | Out-Null
 
 function Invoke-DownloadWithFallback {
@@ -47,7 +57,7 @@ function Invoke-DownloadWithFallback {
             $tmpGz = "$OutFile.dl.gz"
             try {
                 Write-Host "  Fetching $Label ($url)..."
-                if ($url.EndsWith(".gz", [StringComparison]::OrdinalIgnoreCase)) {
+                if ($url.EndsWith(".gz", [StringComparison]::OrdinalIgnoreCase) -and -not $OutFile.EndsWith(".gz", [StringComparison]::OrdinalIgnoreCase)) {
                     Invoke-WebRequest -Uri $url -OutFile $tmpGz -Headers $headers -TimeoutSec 60 -UseBasicParsing
                     $inStream = [System.IO.File]::OpenRead($tmpGz)
                     try {
@@ -89,6 +99,9 @@ Invoke-DownloadWithFallback -Label "v2fly/domain-list-community" -OutFile $dlcTa
     "https://github.com/v2fly/domain-list-community/archive/refs/heads/master.tar.gz"
 )
 tar -xzf $dlcTar -C $dlcExtract
+if ($LASTEXITCODE -ne 0) {
+    throw "tar extraction of $dlcTar failed with exit code $LASTEXITCODE."
+}
 $dlcDataDir = Get-ChildItem -Path $dlcExtract -Directory | ForEach-Object { Join-Path $_.FullName "data" } | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $dlcDataDir) {
     throw "Failed to locate v2fly/domain-list-community data/ directory after extraction."
@@ -130,7 +143,7 @@ $cnLines = New-Object System.Collections.Generic.List[string]
 Get-Content $cnIpipFile | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { $cnLines.Add($_.Trim()) }
 Get-Content $cnV6File | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { $cnLines.Add($_.Trim()) }
 foreach ($line in Get-Content $apnicFile) {
-    if ($line -match '^apnic\|CN\|ipv4\|([0-9.]+)\|([0-9]+)\|(allocated|assigned)$') {
+    if ($line -match '^apnic\|CN\|ipv4\|([0-9.]+)\|([0-9]+)\|[0-9]*\|(allocated|assigned)(?:\|.*)?$') {
         $startIp = [System.Net.IPAddress]::Parse($Matches[1]).GetAddressBytes()
         [Array]::Reverse($startIp)
         $startU32 = [BitConverter]::ToUInt32($startIp, 0)
@@ -139,7 +152,7 @@ foreach ($line in Get-Content $apnicFile) {
         [Array]::Reverse($endBytes)
         $endIp = ([System.Net.IPAddress]::new($endBytes)).ToString()
         $cnLines.Add("$($Matches[1])-$endIp")
-    } elseif ($line -match '^apnic\|CN\|ipv6\|([0-9a-fA-F:]+)\|([0-9]+)\|(allocated|assigned)$') {
+    } elseif ($line -match '^apnic\|CN\|ipv6\|([0-9a-fA-F:]+)\|([0-9]+)\|[0-9]*\|(allocated|assigned)(?:\|.*)?$') {
         $cnLines.Add("$($Matches[1])/$($Matches[2])")
     }
 }
@@ -201,12 +214,15 @@ try {
     Write-Warning "Skipping optional fastly.txt service feed: $($_.Exception.Message)"
 }
 
-# Apply user custom GeoIP overrides from `custom/geoip/*.txt` (appends to existing or creates new category)
+# Apply user custom GeoIP overrides from `custom/geoip/*.txt` (appends cleanly with newline preservation)
 if (Test-Path $CustomGeoIpDir) {
     Get-ChildItem -Path $CustomGeoIpDir -File | Where-Object { -not $_.Name.StartsWith('.') } | ForEach-Object {
         $destFile = Join-Path $GeoIpOverridesDir $_.Name
         if (Test-Path $destFile) {
-            Add-Content -Path $destFile -Value (Get-Content $_.FullName)
+            $merged = @()
+            $merged += [IO.File]::ReadAllLines($destFile)
+            $merged += [IO.File]::ReadAllLines($_.FullName)
+            Set-Content -Path $destFile -Value $merged -Encoding utf8
         } else {
             Copy-Item $_.FullName $destFile -Force
         }

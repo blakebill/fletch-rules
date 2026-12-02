@@ -59,7 +59,10 @@ jobs:
                 if ($exe) {
                   $helpOut = (& $exe.FullName geodata --help) -join "`n"
                   if ($LASTEXITCODE -eq 0 -and $helpOut -match "build-raw" -and $helpOut -match "asn-ipv4-csv") {
-                    Copy-Item $exe.FullName tools\fletch.exe -Force
+                    $destExe = Join-Path (Resolve-Path tools).Path "fletch.exe"
+                    if ($exe.FullName -ne $destExe) {
+                      Copy-Item $exe.FullName $destExe -Force
+                    }
                     $ready = $true
                     Write-Host "Using released Fletch $($latest.tag_name): $(& tools\fletch.exe -v)"
                   } else {
@@ -155,7 +158,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $releases = gh release list --limit 100 --json tagName,createdAt | ConvertFrom-Json | Sort-Object createdAt -Descending
+          $releases = gh release list --limit 100 --json tagName,createdAt | ConvertFrom-Json | Where-Object { $_.tagName -match '^\d{8}$' } | Sort-Object createdAt -Descending
           if ($releases.Count -gt 14) {
             foreach ($old in $releases | Select-Object -Skip 14) {
               Write-Host "Pruning old release $($old.tagName)..."
